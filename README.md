@@ -65,15 +65,16 @@ source of truth, kept in sync with the code on every change.
 
 ### To build the slang sidecar (optional — required for semantic features)
 
-The sidecar is a separate C++ binary that wraps [slang][slang]. It powers
+The sidecar is a separate C++ binary that wraps [slang][slang] (pinned to
+**v12.2** in `slang-sidecar/CMakeLists.txt`). It powers
 semantic diagnostics, type-aware go-to-definition, `typeDefinition`, and
 `implementation`. Without it, mimir runs in tree-sitter-only mode (syntax
 diagnostics + structural navigation).
 
 | Requirement        | Version                          | Notes                                                                          |
 | ------------------ | -------------------------------- | ------------------------------------------------------------------------------ |
-| **CMake**          | 3.20 or newer                    | Drives the out-of-source build.                                                |
-| **C++20 compiler** | gcc 11+ / clang 14+ / MSVC 2022+ | slang requires C++20.                                                          |
+| **CMake**          | 3.28 or newer                    | Drives the out-of-source build (slang v12 requires 3.28).                      |
+| **C++20 compiler** | gcc 11+ / clang 17+ / Xcode 16.4+ / MSVC 14.50+ (VS 2026) | slang requires C++20; these are slang v12's minimums. |
 | **Ninja** or Make  | any recent                       | Build backend; Ninja recommended.                                              |
 | **git**            | any                              | CMake's `FetchContent` pulls slang (~30 MB) and nlohmann_json on first configure. |
 
