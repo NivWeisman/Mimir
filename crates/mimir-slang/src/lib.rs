@@ -45,9 +45,11 @@
 #![warn(rust_2018_idioms)]
 
 pub mod client;
+pub mod input_hash;
 pub mod protocol;
 
 pub use client::{Client, ClientError, Connection, ConnectionError};
+pub use input_hash::compilation_inputs_hash;
 pub use protocol::{
     CompileResult, Diagnostic, ElaborateParams, ExpandMacroParams, ExpandMacroResult,
     MacroDefine, Severity, SourceFile,

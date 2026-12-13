@@ -853,24 +853,8 @@ fn callee_at(rope: &Rope, pos: MimirPos) -> Option<(String, MimirRange, usize)> 
     let paren_idx = paren_open_idx?;
     // Identifier characters immediately before the `(` are the callee.
     // Scan back from paren_idx - 1.
-    let mut id_end = paren_idx;
-    while id_end > 0 {
-        let (_, ch) = chars_before[id_end - 1];
-        if !(ch.is_alphanumeric() || ch == '_' || ch == '$') {
-            break;
-        }
-        id_end -= 1;
-    }
-    let id_start = id_end;
-    // Walk forward to find where the identifier actually starts (the
-    // first char going right that is an identifier char). Same effect
-    // as the reverse take_while in the old impl.
     let mut name_start_idx = paren_idx;
-    while name_start_idx > id_start {
-        let (_, ch) = chars_before[name_start_idx - 1];
-        if !(ch.is_alphanumeric() || ch == '_' || ch == '$') {
-            break;
-        }
+    while name_start_idx > 0 && is_id_char(chars_before[name_start_idx - 1].1) {
         name_start_idx -= 1;
     }
     if name_start_idx == paren_idx {

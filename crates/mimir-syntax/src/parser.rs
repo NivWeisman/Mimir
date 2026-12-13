@@ -45,15 +45,17 @@ pub enum SyntaxParserError {
 /// underlying text.
 ///
 /// Cloning is cheap: `tree_sitter::Tree` is `Arc`-internal, and the source
-/// `String` is the only owned-heap allocation copied. Callers cache a
-/// `SyntaxTree` and hand out clones per LSP request.
+/// is a shared `Arc<str>`, so a clone copies no text. Callers cache a
+/// `SyntaxTree` and hand out clones per LSP request — references / rename
+/// clone *every* workspace tree, so a `String` here used to copy the whole
+/// workspace's text per request.
 #[derive(Debug, Clone)]
 pub struct SyntaxTree {
     /// The tree-sitter parse tree. Cheap to clone (it's an `Arc` internally).
     pub tree: Tree,
-    /// The exact source we parsed. Stored as `String` so we can hand out
-    /// `&str` slices for any byte range a caller asks about.
-    pub source: String,
+    /// The exact source we parsed, shared between clones. Hands out `&str`
+    /// slices for any byte range a caller asks about.
+    pub source: std::sync::Arc<str>,
 }
 
 impl SyntaxTree {
@@ -253,7 +255,7 @@ impl SyntaxParser {
 
         Ok(SyntaxTree {
             tree,
-            source: preprocessed.into_owned(),
+            source: std::sync::Arc::from(preprocessed.into_owned()),
         })
     }
 }
@@ -459,4 +461,16 @@ endclass
             tree.tree.root_node().to_sexp(),
         );
     }
+
+    /// Regression: `SyntaxTree::source` was a `String`, so the "cheap"
+    /// clone handed out per request copied the whole text — references and
+    /// rename clone every workspace tree. Clones must share the text.
+    #[test]
+    fn regression_tree_clone_shares_its_source() {
+        let mut parser = SyntaxParser::new().unwrap();
+        let tree = parser.parse("module m; endmodule\n", None).unwrap();
+        let clone = tree.clone();
+        assert!(std::ptr::eq(tree.source().as_ptr(), clone.source().as_ptr()));
+    }
+
 }

@@ -23,6 +23,13 @@ Slow mode
 ``FAKE_SIDECAR_COMPILE_DELAY_MS`` makes every ``compile`` take that long,
 standing in for a real project whose elaboration takes seconds.
 
+Crash mode
+----------
+``FAKE_SIDECAR_CRASH_ONCE`` names a flag file. The first fake sidecar to
+receive a ``compile`` while that file is absent creates it and exits without
+answering — a slang crash. Every later process (the server's respawn)
+behaves normally.
+
 Request log
 -----------
 When ``FAKE_SIDECAR_LOG`` names a file, every request is appended to it as
@@ -115,6 +122,10 @@ def main() -> int:
         })
         resp: dict = {"id": req.get("id", 0)}
         if method == "compile":
+            crash_flag = os.environ.get("FAKE_SIDECAR_CRASH_ONCE")
+            if crash_flag and not os.path.exists(crash_flag):
+                open(crash_flag, "w").close()
+                return 1
             delay_ms = int(os.environ.get("FAKE_SIDECAR_COMPILE_DELAY_MS", "0") or 0)
             if delay_ms:
                 time.sleep(delay_ms / 1000.0)

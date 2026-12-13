@@ -31,6 +31,7 @@ mod format;
 mod hierarchy_features;
 mod hover_features;
 mod includes;
+mod inlay_features;
 mod lsp_convert;
 mod member_features;
 mod parse_provider;

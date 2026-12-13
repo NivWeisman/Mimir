@@ -50,7 +50,7 @@ Don't introduce cycles; don't pull `tower-lsp` or `tokio` into the lower crates.
 
 ```bash
 cargo check  --workspace
-cargo test   --workspace                   # 676 unit tests today
+cargo test   --workspace                   # 693 unit tests today
 cargo clippy --workspace --all-targets -- -D warnings   # lints test code too
 cargo build  --release                     # produces target/release/mimir-server
 ```
@@ -172,6 +172,7 @@ one.
   | `ElaborateService` | Debounce + dedup + diagnostic publish |
   | `ast_features` | Feature lookups (`definition`, `hover`, `completion`, …) on `MimirAst` |
   | `hierarchy_features` | `callHierarchy/*` + `typeHierarchy/*` (sync helpers, no locks) |
+  | `inlay_features` | Parameter-name inlay hints: call site → callee routing (sync helpers, no locks) |
   | `hover_features` | Hover content builders (declaration lines, signatures, macro bodies, expansion footer) |
   | `member_features` | AST-driven method-call resolution + member completion (tree-sitter fallback) |
   | `references_features` | Definition ranking + workspace-wide reference scan (references + rename) |
@@ -190,7 +191,7 @@ one.
   | `format` | Verible subprocess management for `formatting` / `rangeFormatting` |
   | `includes` | `` `include `` directive scanning for transitive header expansion |
   | `completion_score` | Fuzzy subsequence scorer (used by completion + workspace symbols) |
-  | `mimir-slang` crate | Sidecar process lifecycle + NDJSON framing + protocol types |
+  | `mimir-slang` crate | Sidecar process lifecycle (incl. respawn after crash/hang) + NDJSON framing + protocol types |
   | `mimir-ast` crate | Backend-agnostic AST data types — no I/O, no parser, no LSP deps |
   | `backend` | LSP wire glue — thin coordinator only |
 

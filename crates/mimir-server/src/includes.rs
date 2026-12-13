@@ -190,13 +190,16 @@ where
 /// BFS from each seed: read its text via `read`, scan for directives,
 /// resolve each one against `include_dirs` (with the current file's
 /// directory tried first), and enqueue any newly discovered file. Cycles
-/// are prevented by a visited set keyed on the resolved path; a `read`
-/// returning `None` skips that file with a `warn!` log.
+/// are prevented by a visited set keyed on the *lexically normalised*
+/// path — keying on the joined path let `..` cycles spell the same file
+/// differently every round and never terminate. A `read` returning `None`
+/// skips that file with a `warn!` log.
 ///
 /// The output is the seed list followed by the newly discovered files,
 /// in BFS order. Seeds are preserved verbatim (no canonicalisation) so
 /// callers can match them back to the input list. Discovered files are
-/// added at most once.
+/// added at most once, under their normalised spelling when that names a
+/// readable file.
 #[must_use]
 pub fn expand_includes<F>(
     seeds: &[PathBuf],
@@ -216,7 +219,7 @@ where
     let mut prefetched: HashMap<PathBuf, String> = HashMap::new();
 
     for seed in seeds {
-        if seen.insert(seed.clone()) {
+        if seen.insert(crate::filelist::normalize_lexically(seed)) {
             order.push(seed.clone());
             queue.push_back(seed.clone());
         }
@@ -233,25 +236,33 @@ where
             // only disk seam, which keeps tests stubbable); a successful
             // read doubles as the existence check, and the text is kept
             // for the eventual scan of that file.
+            //
+            // Each candidate is tried under its lexically normalised
+            // spelling first (`a/../b/y.svh` → `b/y.svh`): that is the name
+            // the editor uses for the file, and — more importantly — it
+            // gives every file one spelling, so the visited set below
+            // terminates on cycles through `..`. The raw spelling is the
+            // fallback for the symlink-before-`..` case where the two
+            // disagree.
             let mut probe_hit: Option<(PathBuf, String)> = None;
-            let Some(resolved) = resolve_include_with(&rel, current_dir, include_dirs, |p| {
-                match read(p) {
-                    Some(t) => {
-                        probe_hit = Some((p.to_path_buf(), t));
-                        true
+            let found = resolve_include_with(&rel, current_dir, include_dirs, |p| {
+                let normalized = crate::filelist::normalize_lexically(p);
+                for candidate in [normalized.as_path(), p] {
+                    if let Some(t) = read(candidate) {
+                        probe_hit = Some((candidate.to_path_buf(), t));
+                        return true;
                     }
-                    None => false,
                 }
-            }) else {
+                false
+            });
+            let Some((resolved, hit_text)) = found.and(probe_hit) else {
                 trace!(rel, "include not found in include_dirs; skipping");
                 continue;
             };
-            if let Some((hit_path, hit_text)) = probe_hit {
-                if hit_path == resolved {
-                    prefetched.insert(hit_path, hit_text);
-                }
-            }
-            if seen.insert(resolved.clone()) {
+            // Dedup on the normalised form even when the raw spelling won,
+            // so a symlinked `..` path can't grow without bound either.
+            if seen.insert(crate::filelist::normalize_lexically(&resolved)) {
+                prefetched.insert(resolved.clone(), hit_text);
                 debug!(
                     from = %path.display(),
                     rel,
@@ -460,6 +471,28 @@ mod tests {
             texts.get(p).cloned()
         });
         assert_eq!(got, vec![p("/proj/a.sv"), p("/proj/b.sv")]);
+    }
+
+    /// Regression: headers in sibling directories that include each other
+    /// through `..` used to produce a new spelling of the same path every
+    /// round (`a/../b/y.svh`, `a/../b/../a/x.svh`, …), so the visited set
+    /// never matched and the BFS never terminated. The reader resolves `..`
+    /// like a real filesystem would.
+    #[test]
+    fn regression_dotdot_include_cycle_terminates() {
+        let texts: HashMap<PathBuf, String> = HashMap::from([
+            (p("/proj/a/x.svh"), "`include \"../b/y.svh\"".into()),
+            (p("/proj/b/y.svh"), "`include \"../a/x.svh\"".into()),
+        ]);
+        let mut reads = 0usize;
+        let got = expand_includes(&[p("/proj/a/x.svh")], &[], |path| {
+            reads += 1;
+            assert!(reads < 1_000, "include expansion does not terminate");
+            texts.get(&crate::filelist::normalize_lexically(path)).cloned()
+        });
+        // Discovered files carry their normalised spelling, so index URLs
+        // match the ones the editor uses.
+        assert_eq!(got, vec![p("/proj/a/x.svh"), p("/proj/b/y.svh")]);
     }
 
     /// `expand_includes` survives an unreadable file mid-chain.

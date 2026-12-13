@@ -42,8 +42,7 @@ use std::sync::Arc;
 
 use mimir_core::{Position as MPosition, Range as MRange, TextDocument};
 use mimir_syntax::{
-    calls::{active_arg_index, call_site_at, call_sites_in, CallKind},
-    inlay::hints_for,
+    calls::{active_arg_index, call_site_at},
     signature::signature_for,
     Symbol, SymbolKind as MSymbolKind,
     SyntaxTree,
@@ -70,14 +69,11 @@ use crate::elaborate_service::ElaborateService;
 use crate::format::{invoke_verible, strip_mimir_pragmas, wrap_ifdefs, WrappedSource};
 use crate::lsp_convert::{
     encode_semantic_tokens, into_incomplete, keyword_completion_item, m_fold_to_lsp,
-    make_resolve_data, merge_diagnostics, nest_symbols, param_inlay_hint, range_lines_edit,
+    make_resolve_data, merge_diagnostics, nest_symbols, range_lines_edit,
     semantic_tokens_legend, build_selection_range, symbol_kind_to_completion_kind,
     whole_file_edit, CompletionResolveData,
 };
-use crate::member_features::{
-    builtin_to_symbol, resolve_method_symbol, synth_method_symbol, syntax_member_completion,
-    MethodResolution,
-};
+use crate::member_features::{builtin_to_symbol, syntax_member_completion};
 use crate::parse_provider::TreeSitterProvider;
 use crate::project::{FeatureToggles, FormatterConfig, ResolvedProject};
 use crate::references_features::{collect_references, resolve_definition};
@@ -134,15 +130,33 @@ pub(crate) struct DocumentState {
     /// yet, a full-document sync, an edit we couldn't map) — the next parse
     /// must start from scratch.
     pub(crate) pending_edits: Option<Vec<InputEdit>>,
-    /// Bumped on every mutation of `document`. A re-parse snapshots it and
+    /// Replaced on every mutation of `document`. A re-parse snapshots it and
     /// only stores its result if it is unchanged — unlike the client's
     /// `version`, it can't repeat or go backwards.
+    ///
+    /// Drawn from one process-wide counter ([`next_revision`]), so a value
+    /// is never reused — not even by the same URL after a close and reopen.
+    /// A per-document counter restarting at 0 let a reopened buffer, after
+    /// the same number of edits, match the revision an old compile recorded
+    /// for text that had since been discarded.
     pub(crate) revision: u64,
+    /// The revision the document had when it was opened. `revision ==
+    /// opened_revision` means "untouched since open", i.e. still the disk
+    /// text (see [`crate::slang_adapter::SlangAdapter::fresh_ast`]).
+    pub(crate) opened_revision: u64,
+}
+
+/// Next value of the process-wide document revision counter (see
+/// [`DocumentState::revision`]). Starts at 1 and never repeats.
+pub(crate) fn next_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl DocumentState {
     /// State for a freshly opened document: text only, nothing parsed yet.
     pub(crate) fn new(text: &str, version: i32, language_id: String) -> Self {
+        let revision = next_revision();
         Self {
             document: TextDocument::new(text, version),
             language_id,
@@ -150,7 +164,8 @@ impl DocumentState {
             tree: None,
             index_version: i32::MIN,
             pending_edits: None,
-            revision: 0,
+            revision,
+            opened_revision: revision,
         }
     }
 
@@ -158,7 +173,7 @@ impl DocumentState {
     /// [`Self::pending_edits`] so the next re-parse can replay it onto the
     /// cached tree.
     pub(crate) fn apply_change(&mut self, change: &TextDocumentContentChangeEvent, new_version: i32) {
-        self.revision += 1;
+        self.revision = next_revision();
         match change.range {
             None => {
                 // Full sync (only happens if the client opted out of
@@ -295,12 +310,26 @@ impl Backend {
     /// snapshotted together under one lock, so they always describe each
     /// other no matter how many edits or re-parses are in flight. Otherwise
     /// (first open, full sync) we parse from scratch.
-    #[instrument(level = "debug", skip(self), fields(uri = %uri))]
     async fn reparse_and_publish(&self, uri: Url) {
+        if let Some((diags, version)) = self.reparse(&uri).await {
+            debug!(count = diags.len(), "publishing tree-sitter diagnostics");
+            self.client.publish_diagnostics(uri, diags, Some(version)).await;
+        }
+    }
+
+    /// The work behind [`Self::reparse_and_publish`]: parse, lint, store the
+    /// result, and return the diagnostics to publish together with the
+    /// document version they describe.
+    ///
+    /// `None` means "publish nothing": the parse failed (the last good
+    /// diagnostics stay up) or the document changed while it ran (the
+    /// newer re-parse publishes instead).
+    #[instrument(level = "debug", skip(self), fields(uri = %uri))]
+    async fn reparse(&self, uri: &Url) -> Option<(Vec<Diagnostic>, i32)> {
         mimir_core::time_scope!("syntax.reparse_and_publish");
         let (text, version, revision, incremental_base) = {
             let docs = self.documents.read().await;
-            match docs.get(&uri) {
+            match docs.get(uri) {
                 Some(state) => (
                     state.document.text(),
                     state.document.version(),
@@ -316,7 +345,7 @@ impl Backend {
                     // Race: document was closed between the edit and our
                     // reparse. Nothing to do.
                     debug!("document gone before reparse, skipping");
-                    return;
+                    return None;
                 }
             }
         };
@@ -330,8 +359,8 @@ impl Backend {
         let parse_result = {
             mimir_core::time_scope!("syntax.parse");
             match incremental_base {
-                Some((tree, edits)) => self.ts.parse(&text, &edits, Some(tree)).await,
-                None => self.ts.parse(&text, &[], None).await,
+                Some((tree, edits)) => self.ts.parse(text, &edits, Some(tree)).await,
+                None => self.ts.parse(text, &[], None).await,
             }
         };
         let (mut diags, new_state) = match parse_result {
@@ -346,7 +375,7 @@ impl Backend {
         if let Some((_, tree)) = new_state.as_ref() {
             let cfg = self.slang.current_uvm_lint_config().await;
             if cfg.phase_super_call {
-                let rope = Rope::from_str(&text);
+                let rope = Rope::from_str(tree.source());
                 diags.extend(mimir_syntax::uvm::phase_super_call_diagnostics(
                     tree,
                     &rope,
@@ -363,7 +392,18 @@ impl Backend {
         // When the write does happen, also fold the new symbols into the
         // workspace index and update the workspace tree cache so that
         // closing this file after editing it doesn't leave a stale tree.
-        if let Some((index, tree)) = new_state {
+        //
+        // Publishing follows the same rule. A stale result must not be
+        // published either: the newer re-parse publishes the right list,
+        // and if it gets there first (it can overtake us on the locks
+        // below) ours would replace it. A *failed* parse publishes nothing,
+        // keeping the last good diagnostics — the same last-known-good
+        // policy as the tree.
+        let Some((index, tree)) = new_state else {
+            debug!("parse failed; keeping the last published diagnostics");
+            return None;
+        };
+        {
             // Clone the tree before moving it into the doc store so the
             // workspace tree cache gets the same fresh snapshot.
             // `SyntaxTree` clones cheaply — `tree_sitter::Tree` is backed
@@ -371,7 +411,7 @@ impl Backend {
             let tree_for_cache = tree.clone();
             let updated = {
                 let mut docs = self.documents.write().await;
-                match docs.get_mut(&uri) {
+                match docs.get_mut(uri) {
                     Some(state) if state.revision == revision => {
                         state.index = index.clone();
                         state.tree = Some(tree);
@@ -392,6 +432,9 @@ impl Backend {
                 ws.update_presence(uri.clone(), presence_names);
                 ws.index.update(uri.clone(), &index);
                 ws.trees.insert(uri.clone(), tree_for_cache);
+            } else {
+                debug!("document changed during the parse; a newer re-parse will publish");
+                return None;
             }
         }
 
@@ -399,15 +442,7 @@ impl Backend {
         // feedback (~ms after a keystroke). The deeper slang elaborate
         // is scheduled separately on a debounce timer; when it lands it
         // *overwrites* this publish for files in its compilation unit.
-        let lsp_diags = merge_diagnostics(diags);
-
-        debug!(
-            count = lsp_diags.len(),
-            "publishing tree-sitter diagnostics"
-        );
-        self.client
-            .publish_diagnostics(uri, lsp_diags, Some(version))
-            .await;
+        Some((merge_diagnostics(diags), version))
     }
 
     /// The cached slang AST, but only while the open document `uri` is
@@ -420,11 +455,12 @@ impl Backend {
     /// whatever used to sit there. `None` sends the handler to its
     /// tree-sitter fallback until the debounced re-compile catches up.
     async fn fresh_ast(&self, uri: &Url) -> Option<Arc<mimir_ast::MimirAst>> {
-        let revision = {
+        let (revision, pristine) = {
             let docs = self.documents.read().await;
-            docs.get(uri)?.revision
+            let state = docs.get(uri)?;
+            (state.revision, state.revision == state.opened_revision)
         };
-        self.adapter.fresh_ast(uri, revision).await
+        self.adapter.fresh_ast(uri, revision, pristine).await
     }
 
     /// Snapshot the cached parse tree for `uri`.
@@ -610,6 +646,12 @@ impl Backend {
         // request (which snapshots every project file's text) to get it.
         let include_dirs: Vec<PathBuf> = self.slang.current_include_dirs().await;
         let entries = self.ts.hydrate_paths(&[path.to_path_buf()], &include_dirs).await;
+        // `hydrate_paths` follows the file's `` `include `` chain. Any of
+        // those files the editor has open is authoritative (its unsaved
+        // buffer is what's indexed), so its on-disk parse must not replace
+        // it — the same rule `hydrate_workspace_index` applies. Snapshot
+        // first; the two locks are never held together.
+        let open: HashSet<Url> = self.documents.read().await.keys().cloned().collect();
         let mut ws = self.workspace.write().await;
         // The file itself could not be read (deleted, or it never existed —
         // a closed scratch buffer): whatever we knew about it is stale.
@@ -620,6 +662,10 @@ impl Backend {
             }
         }
         for (url, syms, tree) in entries {
+            if open.contains(&url) {
+                debug!(url = %url, "re-hydrate: file is open in the editor; keeping its buffer's index");
+                continue;
+            }
             debug!(url = %url, count = syms.len(), "re-hydrated single file");
             let names = mimir_syntax::symbols::identifier_names(tree.source());
             ws.update_presence(url.clone(), names);
@@ -1026,6 +1072,12 @@ impl Backend {
         );
         Some(CompletionResponse::Array(items))
     }
+}
+
+/// `true` for `$display`-style system task/function names: they belong to
+/// the simulator, not the workspace, so they are never renamed.
+fn is_system_name(name: &str) -> bool {
+    name.starts_with('$')
 }
 
 // --------------------------------------------------------------------------
@@ -1756,10 +1808,6 @@ impl LanguageServer for Backend {
 
         debug!(language_id, version, bytes = text.len(), "did_open");
 
-        // A file moving closed→open means future did_close must re-read it
-        // from disk. Drop the entire cache so that path is not served stale.
-        self.slang.clear_closed_file_cache().await;
-
         {
             let mut docs = self.documents.write().await;
             docs.insert(uri.clone(), DocumentState::new(&text, version, language_id));
@@ -1807,10 +1855,16 @@ impl LanguageServer for Backend {
             let mut docs = self.documents.write().await;
             docs.remove(&uri);
         }
-        // A file moving open→closed becomes disk-authoritative again. The
-        // user may have changed it via another editor since we last read it,
-        // so drop the entire cache rather than risk serving stale text.
-        self.slang.clear_closed_file_cache().await;
+        // A file moving open→closed becomes disk-authoritative again, and
+        // its text may have changed on disk while it was open (a save, or
+        // another editor), so drop *its* cached disk text. Only its: while a
+        // file is open its buffer overrides the cache, and external edits to
+        // other files arrive through `didChangeWatchedFiles`, which evicts
+        // per path. Clearing everything here made the next compile re-read
+        // every project file from disk after each open/close.
+        if let Ok(path) = uri.to_file_path() {
+            self.slang.evict_closed_file(&path).await;
+        }
         // Closed documents can't be hovered, so their macro-expansion
         // history is dead weight — drop it or the map grows unbounded
         // across a long session.
@@ -1888,8 +1942,12 @@ impl LanguageServer for Backend {
     ///   currently open in the editor, re-hydrate its entry in the
     ///   workspace symbol index (open buffers always win — they're
     ///   authoritative for unsaved content).
-    /// * Deleted (any watched path) → evict the URL from the workspace
-    ///   index.
+    /// * Deleted (any watched path) → drop its cached disk text and evict
+    ///   the URL from the workspace index (unless it is open: the buffer
+    ///   outlives the file).
+    /// * Any source-file change or delete → one slang elaborate for the
+    ///   whole batch, so diagnostics follow external edits (`git pull`,
+    ///   generators) without waiting for the next keystroke.
     ///
     /// The watcher is registered dynamically in `initialized` — clients
     /// without `workspace.didChangeWatchedFiles.dynamicRegistration` send
@@ -1897,6 +1955,11 @@ impl LanguageServer for Backend {
     #[instrument(level = "debug", skip_all, fields(count = params.changes.len()))]
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
         mimir_core::time_scope!("lsp.did_change_watched_files");
+        // First source file whose on-disk contents changed in this batch:
+        // the compilation's inputs moved, so slang must re-run once the
+        // batch is processed (a `git checkout` delivers dozens of events;
+        // one schedule covers them all).
+        let mut recompile_trigger: Option<Url> = None;
         for evt in params.changes {
             let path = match evt.uri.to_file_path() {
                 Ok(p) => p,
@@ -1910,6 +1973,18 @@ impl LanguageServer for Backend {
 
             match evt.typ {
                 FileChangeType::DELETED => {
+                    // Whatever we read from disk is gone: a deleted project
+                    // file must not keep being compiled from its cached text.
+                    self.slang.evict_closed_file(&path).await;
+                    if !is_mimir_toml {
+                        recompile_trigger.get_or_insert_with(|| evt.uri.clone());
+                    }
+                    // An open buffer outlives its file — the editor still
+                    // shows (and may re-save) it, so its index stays.
+                    if self.documents.read().await.contains_key(&evt.uri) {
+                        debug!(uri = %evt.uri, "deleted file is open in editor; keeping its index");
+                        continue;
+                    }
                     debug!(path = %path.display(), "watched file deleted; evicting");
                     let mut ws = self.workspace.write().await;
                     ws.evict(&evt.uri);
@@ -1933,10 +2008,15 @@ impl LanguageServer for Backend {
                         // cached text so the next request re-reads from disk.
                         self.slang.evict_closed_file(&path).await;
                         self.rehydrate_single_file(&path).await;
+                        recompile_trigger.get_or_insert_with(|| evt.uri.clone());
                     }
                 }
                 _ => {}
             }
+        }
+        if let Some(trigger) = recompile_trigger {
+            debug!(trigger = %trigger, "on-disk sources changed; scheduling slang elaborate");
+            self.elaborate.schedule(trigger).await;
         }
     }
 
@@ -2428,12 +2508,16 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
         let rope = Rope::from_str(tree.source());
-        let Some((_name, range)) =
+        let Some((name, range)) =
             mimir_syntax::symbols::identifier_and_range_at(&tree, &rope, target)
         else {
             debug!("prepare_rename: cursor not on identifier");
             return Ok(None);
         };
+        if is_system_name(name) {
+            debug!(name, "prepare_rename: system task/function names can't be renamed");
+            return Ok(None);
+        }
         debug!(range = ?range, "prepare_rename: identifier found");
         Ok(Some(PrepareRenameResponse::Range(m_range_to_lsp(range))))
     }
@@ -2462,6 +2546,12 @@ impl LanguageServer for Backend {
         let pos = params.text_document_position.position;
         let target = MPosition::new(pos.line, pos.character);
         let new_name = params.new_name;
+        if !mimir_syntax::keywords::is_valid_identifier(&new_name) {
+            debug!(new_name = %new_name, "rename: new name is not a usable identifier");
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                "`{new_name}` is not a valid SystemVerilog identifier"
+            )));
+        }
 
         let Some(cursor_tree) = self.cached_tree(&uri).await else {
             debug!("rename: no tree available");
@@ -2475,6 +2565,10 @@ impl LanguageServer for Backend {
             debug!("rename: cursor not on identifier");
             return Ok(None);
         };
+        if is_system_name(name) {
+            debug!(name, "rename: system task/function names can't be renamed");
+            return Ok(None);
+        }
         let name = name.to_owned();
 
         let locations = self
@@ -3018,131 +3112,19 @@ impl LanguageServer for Backend {
             .ok()
             .and_then(|p| p.to_str().map(str::to_owned));
 
-        let call_sites = call_sites_in(&tree, &rope, vp_range);
-        debug!(
-            calls = call_sites.len(),
-            "inlay_hint trace: scanning AST for call sites in viewport",
-        );
-
         let hint_mode = self.slang.current_method_hint_mode().await;
 
         let ws = self.workspace.read().await;
-        let mut hints: Vec<InlayHint> = Vec::new();
-
-        for call in &call_sites {
-            let kind_label = match &call.kind {
-                CallKind::Function => "function",
-                CallKind::Method { .. } => "method",
-                CallKind::Macro => "macro",
-            };
-            let receiver = match &call.kind {
-                CallKind::Method { receiver_text, .. } => Some(receiver_text.as_str()),
-                _ => None,
-            };
-
-            // Method-call routing. Four shapes:
-            //   * `this.X(...)`  → resolve via enclosing class
-            //   * `super.X(...)` → resolve via enclosing class's `extends` chain
-            //   * `new(...)`      → resolve via LHS of the surrounding assignment
-            //                       (receiver_text is empty for `class_new` calls)
-            //   * `obj.X(...)`    → resolve via the AST-declared type of `obj`
-            if matches!(call.kind, CallKind::Method { .. }) {
-                let recv = receiver.unwrap_or("");
-
-                // Slang-first: the reference map resolves the method name
-                // token to its declaration regardless of where in the
-                // inheritance chain it lives (including UVM bases the
-                // tree-sitter workspace index never sees). Read its params
-                // and render hints directly, skipping the tree-sitter
-                // resolver entirely on a hit.
-                if let (Some(ast), Some(path)) = (&cached_ast, &file_path) {
-                    let name_pos = mimir_ast::MimirPos {
-                        line: call.name_range.start.line,
-                        character: call.name_range.start.character,
-                    };
-                    if let Some(params) =
-                        ast_features::method_params_at(ast, path, name_pos)
-                    {
-                        let sym = synth_method_symbol(call, params);
-                        let labels = hints_for(call, &sym, hint_mode);
-                        debug!(
-                            name = %call.name,
-                            receiver = recv,
-                            via = "slang-refmap",
-                            sym_params = sym.params.as_ref().map(|p| p.len()).unwrap_or(0),
-                            call_args = call.args.len(),
-                            labels = labels.len(),
-                            "inlay_hint trace: method resolved",
-                        );
-                        hints.extend(labels.into_iter().map(param_inlay_hint));
-                        continue;
-                    }
-                }
-
-                let resolved = resolve_method_symbol(call, recv, &tree, &rope, &index, &ws.index);
-                match resolved {
-                    MethodResolution::Resolved(sym, source_label) => {
-                        let labels = hints_for(call, &sym, hint_mode);
-                        debug!(
-                            name = %call.name,
-                            receiver = recv,
-                            via = source_label,
-                            sym_params = sym.params.as_ref().map(|p| p.len()).unwrap_or(0),
-                            call_args = call.args.len(),
-                            labels = labels.len(),
-                            "inlay_hint trace: method resolved",
-                        );
-                        hints.extend(labels.into_iter().map(param_inlay_hint));
-                    }
-                    MethodResolution::NotResolved(reason) => {
-                        debug!(
-                            name = %call.name,
-                            kind = kind_label,
-                            receiver = recv,
-                            args = call.args.len(),
-                            line = call.name_range.start.line,
-                            col = call.name_range.start.character,
-                            reason,
-                            "inlay_hint trace: method NOT resolved — slang would help here",
-                        );
-                    }
-                }
-                continue;
-            }
-
-            // Same-file (DocumentState.index) first.
-            let same_file_hit = index.iter().find(|s| s.name == call.name).cloned();
-            // Workspace-wide (filelist + include-chain hydration) fallback.
-            let workspace_hit = if same_file_hit.is_none() {
-                ws.index.lookup(&call.name).first().map(|e| e.symbol.clone())
-            } else {
-                None
-            };
-            let sym = same_file_hit.clone().or(workspace_hit.clone());
-
-            debug!(
-                name = %call.name,
-                kind = kind_label,
-                args = call.args.len(),
-                line = call.name_range.start.line,
-                col = call.name_range.start.character,
-                same_file_hit = same_file_hit.is_some(),
-                workspace_hit = workspace_hit.is_some(),
-                resolved = sym.is_some(),
-                slang_would_help = sym.is_none(),
-                "inlay_hint trace: symbol lookup",
-            );
-
-            let Some(sym) = sym else { continue };
-
-            hints.extend(hints_for(call, &sym, hint_mode).into_iter().map(param_inlay_hint));
-        }
-
-        debug!(
-            emitted = hints.len(),
-            "inlay_hint trace: done — these are the hints the editor will show",
-        );
-        Ok(Some(hints))
+        let ctx = crate::inlay_features::InlayContext {
+            tree: &tree,
+            rope: &rope,
+            same_file_index: &index,
+            workspace: &ws.index,
+            ast: cached_ast.as_deref(),
+            file_path: file_path.as_deref(),
+            mode: hint_mode,
+        };
+        Ok(Some(crate::inlay_features::parameter_hints(&ctx, vp_range)))
     }
 
     #[instrument(
@@ -3852,6 +3834,10 @@ mod tests {
     // Regression tests
     // ------------------------------------------------------------------
 
+    async fn revision_of(backend: &Backend, uri: &Url) -> u64 {
+        backend.documents.read().await[uri].revision
+    }
+
     fn open_params(uri: &Url, text: &str) -> DidOpenTextDocumentParams {
         DidOpenTextDocumentParams {
             text_document: TextDocumentItem {
@@ -4106,7 +4092,7 @@ mod tests {
         };
         backend
             .adapter
-            .set_cached_ast_for_test(ast, HashMap::from([(uri.clone(), 0u64)]))
+            .set_cached_ast_for_test(ast, HashMap::from([(uri.clone(), revision_of(backend, &uri).await)]))
             .await;
 
         let definition_at = |line: u32, character: u32| {
@@ -4237,6 +4223,155 @@ mod tests {
             ws.files_containing("scratch_mod").map_or(true, |s| s.is_empty()),
             "presence index must be cleaned up too",
         );
+    }
+
+    /// Regression: a `Deleted` watcher event evicted the file's index entry
+    /// even while the file was open — the editor still shows (and can
+    /// re-save) the buffer, so its symbols must stay findable.
+    #[tokio::test]
+    async fn regression_watched_delete_keeps_an_open_buffers_index() {
+        let (service, _socket) = tower_lsp::LspService::new(|client| Backend::new(client, None));
+        let backend = service.inner();
+        let uri = Url::parse("file:///tmp/mimir-deleted-but-open.sv").unwrap();
+        backend.did_open(open_params(&uri, "module still_open; endmodule\n")).await;
+
+        backend
+            .did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent { uri: uri.clone(), typ: FileChangeType::DELETED }],
+            })
+            .await;
+
+        let ws = backend.workspace.read().await;
+        assert!(!ws.index.lookup("still_open").is_empty(), "open buffer's index must survive");
+        assert!(ws.trees.contains_key(&uri));
+    }
+
+    /// Regression: a `Changed` event for a closed file re-hydrates it *and
+    /// its `` `include `` chain*, and wrote every result into the index —
+    /// replacing an open header's unsaved buffer with its on-disk parse.
+    #[tokio::test]
+    async fn regression_rehydrate_does_not_clobber_an_open_included_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("top.sv");
+        let inc = dir.path().join("inc.svh");
+        std::fs::write(&top, "`include \"inc.svh\"\nmodule top_mod; endmodule\n").unwrap();
+        std::fs::write(&inc, "class disk_cls; endclass\n").unwrap();
+
+        let (service, _socket) = tower_lsp::LspService::new(|client| Backend::new(client, None));
+        let backend = service.inner();
+        let inc_uri = Url::from_file_path(&inc).unwrap();
+        backend.did_open(open_params(&inc_uri, "class buffer_cls; endclass\n")).await;
+
+        backend
+            .did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: Url::from_file_path(&top).unwrap(),
+                    typ: FileChangeType::CHANGED,
+                }],
+            })
+            .await;
+
+        let ws = backend.workspace.read().await;
+        assert!(!ws.index.lookup("top_mod").is_empty(), "the changed file itself is re-indexed");
+        assert!(!ws.index.lookup("buffer_cls").is_empty(), "open header keeps its buffer's index");
+        assert!(ws.index.lookup("disk_cls").is_empty(), "on-disk header must not replace it");
+    }
+
+    /// Regression: a re-parse whose document changed while it ran still
+    /// published its (stale) diagnostics, and a newer re-parse that had
+    /// already published could be overwritten by them. A stale re-parse
+    /// must hand nothing to publish; the current one must.
+    #[tokio::test]
+    async fn regression_stale_reparse_publishes_nothing() {
+        let (service, _socket) = tower_lsp::LspService::new(|client| Backend::new(client, None));
+        let backend = service.inner();
+        let uri = Url::parse("file:///tmp/stale-publish.sv").unwrap();
+        backend.did_open(open_params(&uri, "module a;\nendmodule\n")).await;
+
+        // Park the parser so the re-parse snapshots the text, then waits.
+        let parked = backend.ts.lock_parser_for_test().await;
+        let stale = backend.reparse(&uri);
+        let edit_and_release = async {
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            // An edit lands while the parse is parked.
+            let change = TextDocumentContentChangeEvent {
+                range: Some(lsp_range(0, 0, 0, 0)),
+                range_length: None,
+                text: "module ;\n".to_string(),
+            };
+            backend.documents.write().await.get_mut(&uri).unwrap().apply_change(&change, 2);
+            drop(parked);
+        };
+        let (result, ()) = tokio::join!(stale, edit_and_release);
+        assert!(result.is_none(), "a stale re-parse must not publish");
+
+        let (_, version) = backend.reparse(&uri).await.expect("the current re-parse publishes");
+        assert_eq!(version, 2);
+    }
+
+    /// Regression: revisions restarted at 0 on every `did_open`. Edit a
+    /// file, let a compile record its revision, close without saving,
+    /// reopen and make the same number of edits — the AST compiled from the
+    /// discarded text was reported fresh for the new buffer.
+    #[tokio::test]
+    async fn regression_reopened_document_never_matches_an_old_compile() {
+        let (service, _socket) = tower_lsp::LspService::new(|client| Backend::new(client, None));
+        let backend = service.inner();
+        let uri = Url::parse("file:///tmp/aba.sv").unwrap();
+        let edit = |v| change(&uri, v, Some(lsp_range(0, 0, 0, 0)), "// x\n");
+
+        backend.did_open(open_params(&uri, "module discarded;\nendmodule\n")).await;
+        backend.did_change(edit(2)).await;
+        let compiled_at = revision_of(backend, &uri).await;
+        backend
+            .adapter
+            .set_cached_ast_for_test(
+                mimir_ast::MimirAst { files: vec![] },
+                HashMap::from([(uri.clone(), compiled_at)]),
+            )
+            .await;
+        assert!(backend.fresh_ast(&uri).await.is_some(), "precondition: AST fresh for its buffer");
+
+        backend
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+            })
+            .await;
+        backend.did_open(open_params(&uri, "module reopened;\nendmodule\n")).await;
+        backend.did_change(edit(2)).await;
+        assert!(
+            backend.fresh_ast(&uri).await.is_none(),
+            "an AST compiled from a discarded buffer must not be fresh for a reopened one",
+        );
+    }
+
+    /// Regression: `didOpen` / `didClose` cleared the *whole* closed-file
+    /// disk cache, so the next compile re-read every project file from disk
+    /// because one file changed state. Only the file that was closed needs
+    /// to go.
+    #[tokio::test]
+    async fn regression_open_close_evicts_only_that_file_from_the_disk_cache() {
+        let (service, _socket) = tower_lsp::LspService::new(|client| Backend::new(client, None));
+        let backend = service.inner();
+        let a = PathBuf::from("/tmp/mimir-cache-a.sv");
+        let b = PathBuf::from("/tmp/mimir-cache-b.sv");
+        backend.slang.seed_closed_file_for_test(&a, "module a; endmodule\n").await;
+        backend.slang.seed_closed_file_for_test(&b, "module b; endmodule\n").await;
+
+        let a_uri = Url::from_file_path(&a).unwrap();
+        backend.did_open(open_params(&a_uri, "module a; endmodule\n")).await;
+        assert_eq!(backend.slang.cached_closed_paths_for_test().await.len(), 2, "open keeps the cache");
+
+        backend
+            .did_close(DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: a_uri },
+            })
+            .await;
+        let cached = backend.slang.cached_closed_paths_for_test().await;
+        assert!(!cached.contains(&a), "the closed file is re-read from disk next time");
+        assert!(cached.contains(&b), "other files' cached text survives");
     }
 
     /// `rename` must advertise prepare support in `initialize`.

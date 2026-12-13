@@ -69,7 +69,7 @@ impl TreeSitterProvider {
     /// Returns `None` on a parser error (already logged at `error!`).
     pub(crate) async fn parse(
         &self,
-        text: &str,
+        text: String,
         edits: &[InputEdit],
         prior_tree: Option<SyntaxTree>,
     ) -> Option<ParseResult> {
@@ -80,25 +80,46 @@ impl TreeSitterProvider {
             t
         });
 
-        let tree = {
-            let mut parser = self.parser.lock().await;
-            match parser.parse(text, prev.as_ref().map(|t| &t.tree)) {
+        // Parse, diagnostics and indexing are CPU-bound — tens of ms on a
+        // large file, on every keystroke. `block_in_place` tells the runtime
+        // this worker is busy so the tasks queued on it move to another
+        // thread instead of stalling behind the parse.
+        //
+        // Deliberately *not* `spawn_blocking`: that adds an await point, and
+        // a request the editor sends right after an edit (outline, semantic
+        // tokens, …) would then be served from the pre-edit tree — or, right
+        // after `didOpen`, from no tree at all. Running in place keeps "an
+        // edit is fully indexed before the next message is handled".
+        let parser = self.parser.lock().await;
+        let work = move || {
+            let mut parser = parser;
+            let tree = match parser.parse(&text, prev.as_ref().map(|t| &t.tree)) {
                 Ok(t) => t,
                 Err(e) => {
                     error!(error = %e, "tree-sitter parse failed");
                     return None;
                 }
-            }
+            };
+            drop(parser);
+            // The tree's own text: what its byte offsets index into.
+            let rope = Rope::from_str(tree.source());
+            let diagnostics = mimir_syntax::diagnostics::collect(&tree, &rope);
+            let symbols = mimir_syntax::symbols::index(&tree, &rope);
+            Some(ParseResult {
+                tree,
+                diagnostics,
+                symbols,
+            })
         };
-
-        let rope = Rope::from_str(text);
-        let diagnostics = mimir_syntax::diagnostics::collect(&tree, &rope);
-        let symbols = mimir_syntax::symbols::index(&tree, &rope);
-        Some(ParseResult {
-            tree,
-            diagnostics,
-            symbols,
-        })
+        // `block_in_place` is only available on the multi-thread runtime
+        // (the server's); unit tests on a current-thread runtime run inline.
+        if tokio::runtime::Handle::current().runtime_flavor()
+            == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            tokio::task::block_in_place(work)
+        } else {
+            work()
+        }
     }
 
     /// Bulk-parse a list of on-disk paths for workspace index hydration.
@@ -190,7 +211,7 @@ mod tests {
     #[tokio::test]
     async fn parse_empty_text_succeeds() {
         let provider = TreeSitterProvider::new();
-        let result = provider.parse("", &[], None).await;
+        let result = provider.parse(String::new(), &[], None).await;
         assert!(result.is_some(), "empty text should parse without error");
     }
 
@@ -198,7 +219,7 @@ mod tests {
     async fn parse_returns_symbols_and_clean_diagnostics() {
         let provider = TreeSitterProvider::new();
         let src = "module foo; endmodule\n";
-        let result = provider.parse(src, &[], None).await.expect("parse failed");
+        let result = provider.parse(src.to_owned(), &[], None).await.expect("parse failed");
         assert!(
             result.symbols.iter().any(|s| s.name == "foo"),
             "expected 'foo' in symbol index"
@@ -213,11 +234,11 @@ mod tests {
     async fn parse_with_prior_tree_succeeds() {
         let provider = TreeSitterProvider::new();
         let src = "module bar; endmodule\n";
-        let r1 = provider.parse(src, &[], None).await.expect("first parse");
+        let r1 = provider.parse(src.to_owned(), &[], None).await.expect("first parse");
         // Second parse reusing the prior tree — no edits means the text is
         // unchanged, so the prior tree is a valid incremental base as-is.
         let r2 = provider
-            .parse(src, &[], Some(r1.tree))
+            .parse(src.to_owned(), &[], Some(r1.tree))
             .await
             .expect("second parse");
         assert!(r2.symbols.iter().any(|s| s.name == "bar"));
@@ -294,4 +315,43 @@ mod tests {
 
         assert!(provider.hydrate_file_only(&dir.path().join("nope.sv")).await.is_none());
     }
+
+    /// Regression: the interactive parse (plus diagnostics and indexing)
+    /// ran inline on a runtime worker, so a big file stalled every task
+    /// queued on that worker until it finished. Other tasks must keep
+    /// running while a parse is in progress.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn regression_parse_does_not_stall_other_tasks() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let provider = Arc::new(TreeSitterProvider::new());
+        let ticks = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // Another task on the (only) worker, counting while it gets to run.
+        let ticker = {
+            let (ticks, stop) = (ticks.clone(), stop.clone());
+            tokio::spawn(async move {
+                while !stop.load(Ordering::SeqCst) {
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        let parse = {
+            let (provider, ticks) = (provider.clone(), ticks.clone());
+            tokio::spawn(async move {
+                let big: String =
+                    (0..20_000).map(|i| format!("module m{i}; endmodule\n")).collect();
+                let before = ticks.load(Ordering::SeqCst);
+                let result = provider.parse(big, &[], None).await;
+                (result.is_some(), ticks.load(Ordering::SeqCst) - before)
+            })
+        };
+        let (parsed, ticks_during_parse) = parse.await.unwrap();
+        stop.store(true, Ordering::SeqCst);
+        ticker.await.unwrap();
+        assert!(parsed);
+        assert!(ticks_during_parse > 0, "the other task was frozen for the whole parse");
+    }
+
 }
