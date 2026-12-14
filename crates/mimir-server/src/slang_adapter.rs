@@ -420,12 +420,24 @@ impl SlangAdapter {
     /// A document the compile never saw as an open buffer (it was opened
     /// afterwards) was compiled from disk, which is what a freshly opened
     /// buffer holds — so it counts as fresh until its first edit
-    /// (`revision == 0`).
-    pub(crate) async fn fresh_ast(&self, uri: &Url, revision: u64) -> Option<Arc<MimirAst>> {
+    /// (`pristine`: unchanged since open).
+    ///
+    /// Revisions are process-wide unique (`backend::next_revision`), so a
+    /// reopened document can never match a revision recorded for an
+    /// earlier, discarded buffer of the same URL.
+    pub(crate) async fn fresh_ast(
+        &self,
+        uri: &Url,
+        revision: u64,
+        pristine: bool,
+    ) -> Option<Arc<MimirAst>> {
         let guard = self.cached_ast.read().await;
         let cached = guard.as_ref()?;
-        let compiled = cached.revisions.get(uri).copied().unwrap_or(0);
-        (compiled == revision).then(|| cached.ast.clone())
+        let fresh = match cached.revisions.get(uri) {
+            Some(&compiled) => compiled == revision,
+            None => pristine,
+        };
+        fresh.then(|| cached.ast.clone())
     }
 
     /// Record that the cached AST is (still) valid for the open documents at

@@ -5,6 +5,8 @@
 //! * [`KEYWORDS`] — the full static list (~250 words).
 //! * [`matches_prefix`] — case-insensitive prefix iterator over that list.
 //!   Used by `mimir-server` to append keyword candidates to completion lists.
+//! * [`is_keyword`] / [`is_valid_identifier`] — "may this word be used as a
+//!   name?" checks (rename validates the new name with them).
 //! * [`KEYWORD_SNIPPETS`] / [`snippet_for`] — LSP snippet bodies for block
 //!   constructs (`module`, `always_ff`, …).
 //! * [`KEYWORD_DOCS`] / [`SYSTEM_TASK_DOCS`] / [`doc_for`] — one-line
@@ -272,6 +274,31 @@ pub const KEYWORDS: &[&str] = &[
 pub fn matches_prefix(prefix: &str) -> impl Iterator<Item = &'static str> {
     let p = prefix.to_ascii_lowercase();
     KEYWORDS.iter().copied().filter(move |kw| kw.starts_with(p.as_str()))
+}
+
+/// `true` when `word` is a reserved keyword. Case-sensitive, like the
+/// language: `class` is reserved, `Class` is an ordinary identifier.
+#[must_use]
+pub fn is_keyword(word: &str) -> bool {
+    KEYWORDS.contains(&word)
+}
+
+/// `true` when `name` can be written as a plain SystemVerilog
+/// `simple_identifier` (IEEE 1800-2017 §5.6): a letter or `_`, then
+/// letters, digits, `_` or `$`, and not a reserved keyword.
+///
+/// Escaped identifiers (`\a+b `) and system names (`$display`) are
+/// deliberately rejected — this is the check `rename` runs on the user's
+/// new name before splicing it into every occurrence.
+#[must_use]
+pub fn is_valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        && !is_keyword(name)
 }
 
 /// LSP snippet bodies for the SV constructs users almost always want
@@ -845,4 +872,17 @@ mod tests {
             assert!(doc_for(st).is_some(), "missing system-task doc: {st}");
         }
     }
+
+    /// Regression: rename used to splice any string into the code. These
+    /// are the names it must now refuse — and a few it must accept.
+    #[test]
+    fn regression_is_valid_identifier_rejects_unusable_names() {
+        for bad in ["", "1abc", "foo bar", "a-b", "class", "endmodule", "$display", "\\esc "] {
+            assert!(!is_valid_identifier(bad), "{bad:?} must be rejected");
+        }
+        for good in ["foo", "_x", "a1$b", "Class", "uvm_component"] {
+            assert!(is_valid_identifier(good), "{good:?} must be accepted");
+        }
+    }
+
 }

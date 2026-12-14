@@ -338,6 +338,41 @@ class ServerRegressionTest(unittest.TestCase):
             a_text.replace("idx", "counter"),
         )
 
+    def test_rename_rejects_a_name_that_is_not_an_identifier(self) -> None:
+        """Rename used to splice any string — empty, ``foo bar``, a keyword —
+        into every occurrence, breaking the code."""
+        from .lsp_client import LspError
+
+        lsp = self._start()
+        uri = self.ws.uri("r.sv")
+        lsp.did_open(uri, "module r;\n  int count;\n  initial count = 1;\nendmodule\n")
+        self._assert_alive(lsp, uri)
+        for bad in ["", "foo bar", "1abc", "class"]:
+            with self.assertRaises(LspError, msg=f"new name {bad!r} must be refused"):
+                lsp.request(
+                    "textDocument/rename",
+                    {"textDocument": {"uri": uri}, "position": _pos(1, 6), "newName": bad},
+                )
+        # A valid name still works.
+        edit = lsp.request(
+            "textDocument/rename",
+            {"textDocument": {"uri": uri}, "position": _pos(1, 6), "newName": "total"},
+        )
+        self.assertEqual(len(edit["changes"][uri]), 2)
+
+    def test_system_tasks_cannot_be_renamed(self) -> None:
+        """``prepareRename`` / ``rename`` on ``$display`` used to rewrite every
+        call of the system task across the project."""
+        lsp = self._start()
+        uri = self.ws.uri("s.sv")
+        lsp.did_open(uri, 'module s;\n  initial $display("x");\nendmodule\n')
+        self._assert_alive(lsp, uri)
+        params = {"textDocument": {"uri": uri}, "position": _pos(1, 11)}
+        self.assertIsNone(lsp.request("textDocument/prepareRename", params))
+        self.assertIsNone(
+            lsp.request("textDocument/rename", {**params, "newName": "my_display"})
+        )
+
     def test_rename_from_a_class_declaration_updates_same_file_uses(self) -> None:
         """Renaming a class with the cursor on its *declaration* used to
         change only the declaration, leaving every use in the file behind."""
@@ -560,6 +595,33 @@ class SlangPlumbingRegressionTest(unittest.TestCase):
         self.lsp.did_close(self.a_uri)
         self._wait_for_diags(self.a_uri, lambda d: [x["code"] for x in d] == ["FakeError"])
 
+    def _watched(self, uri: str, typ: int) -> None:
+        """Send ``workspace/didChangeWatchedFiles`` (1 created, 2 changed,
+        3 deleted) as the editor's file watcher would."""
+        self.lsp.notify(
+            "workspace/didChangeWatchedFiles", {"changes": [{"uri": uri, "type": typ}]}
+        )
+
+    def test_external_change_to_a_closed_file_recompiles(self) -> None:
+        """A closed project file edited on disk (``git pull``, a generator)
+        was re-indexed but never re-elaborated: its slang diagnostics stayed
+        stale until the user next typed somewhere."""
+        self._settle()
+        self.ws.write("b.sv", "module b;\n  wire SLANG_ERROR_HERE;\nendmodule\n")
+        self._watched(self.b_uri, 2)
+        self._wait_for_diags(self.b_uri, lambda d: [x["code"] for x in d] == ["FakeError"])
+
+    def test_deleted_project_file_is_not_compiled_from_its_cached_text(self) -> None:
+        """Deleting a closed project file left its old text in the
+        closed-file cache, so slang kept compiling (and flagging) a file
+        that no longer exists."""
+        self._settle()
+        (self.ws.root / "a.sv").unlink()
+        self._watched(self.a_uri, 3)
+        self._wait_for_diags(self.a_uri, lambda d: d == [])
+        last_a = [f for f in self._compiles()[-1]["files"] if f["path"].endswith("a.sv")]
+        self.assertTrue(all(not f["marker"] for f in last_a), last_a)
+
     # -- request assembly --------------------------------------------------
 
     def test_open_buffer_replaces_project_file_written_with_dotdot(self) -> None:
@@ -598,6 +660,58 @@ class SlangPlumbingRegressionTest(unittest.TestCase):
         # …and it is indexed for navigation as well.
         symbols = self.lsp.request("workspace/symbol", {"query": "legacy"})
         self.assertIn("legacy", [s["name"] for s in symbols or []])
+
+
+class SidecarCrashRegressionTest(unittest.TestCase):
+    """The slang sidecar dies on the startup compile."""
+
+    def test_server_recovers_after_the_sidecar_crashes(self) -> None:
+        """The sidecar processes were spawned once: after a crash every
+        later compile failed, and slang diagnostics never came back until
+        the editor restarted the server. The next compile must go to a
+        fresh sidecar."""
+        ws = _Workspace()
+        self.addCleanup(ws.cleanup)
+        flag = ws.root / "crashed-once"
+        text = "module a;\n  wire SLANG_ERROR_HERE;\nendmodule\n"
+        ws.write("a.sv", text)
+        ws.write(".mimir.toml", '[slang]\nfiles = ["a.sv"]\ndebounce_ms = 100\n')
+        lsp = MimirLspClient(env={
+            "MIMIR_SLANG_PATH": str(FAKE_SIDECAR),
+            "FAKE_SIDECAR_CRASH_ONCE": str(flag),
+        })
+        self.addCleanup(lsp.close)
+        lsp.initialize(workspace_root=ws.root)
+        uri = ws.uri("a.sv")
+
+        deadline = time.monotonic() + 20.0
+        while not flag.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(flag.exists(), "precondition: the startup compile crashed the sidecar")
+
+        # Any edit schedules the next compile.
+        lsp.did_open(uri, text)
+        _change(lsp, uri, 2, _range(0, 0, 0, 0), "// edited\n")
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            hits = [
+                p for p in lsp.collected_notifications("textDocument/publishDiagnostics")
+                if p.get("uri") == uri
+                and any(d.get("code") == "FakeError" for d in p["diagnostics"])
+            ]
+            if hits:
+                break
+            try:
+                lsp.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+            except Exception:
+                pass
+            time.sleep(0.1)
+        else:
+            self.fail(
+                "slang diagnostics never came back after the sidecar crash\n"
+                f"--- stderr ---\n{lsp.stderr_text[-3000:]}"
+            )
+        self.assertIn("restarted the slang sidecar", lsp.stderr_text)
 
 
 class SlowCompileRegressionTest(SlangPlumbingRegressionTest):

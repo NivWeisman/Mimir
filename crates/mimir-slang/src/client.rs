@@ -33,9 +33,13 @@
 //! * Sidecar replies with an `error` field → [`ConnectionError::Sidecar`].
 //! * Sidecar replies but the JSON doesn't decode → [`ConnectionError::Decode`].
 //!
-//! None of these are recoverable inside the client. The server is expected
-//! to log the error, drop the [`Client`] (which kills the child on drop),
-//! and either respawn or fall back to tree-sitter-only mode.
+//! * Sidecar doesn't answer within the request deadline →
+//!   [`ConnectionError::Timeout`].
+//!
+//! None of these is recoverable *within* the failing request. A crash or a
+//! timeout additionally kills that sidecar process, and [`Client`] spawns a
+//! replacement before the next request on the same connection — so the
+//! server sees one failed request, not a permanently dead slang backend.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -470,42 +474,111 @@ where
 /// The concrete [`Connection`] type over one sidecar child's piped stdio.
 type SidecarConnection = Connection<BufReader<ChildStdout>, ChildStdin>;
 
-/// What [`Client::spawn_one`] hands back: a framed connection, the child
-/// process, and the task draining its stderr.
-type SpawnedSidecar = (SidecarConnection, Child, JoinHandle<()>);
+/// One running sidecar process: its framed connection, the child, and the
+/// task draining its stderr — plus whether it is still usable.
+///
+/// A process that crashed (`Closed` / `Io`) or hung (`Timeout`) is marked
+/// unhealthy and killed on the spot; [`Client`] replaces it with a fresh
+/// spawn before the next request (see [`Client::ensure_healthy`]).
+struct SidecarProcess {
+    /// `"compile"` or `"expand"` — for logs.
+    label: &'static str,
+    conn: SidecarConnection,
+    child: Child,
+    /// Drains the child's stderr into `tracing`; aborted on drop.
+    stderr_pump: JoinHandle<()>,
+    /// `false` once a request failed in a way the process can't recover
+    /// from. The next request respawns it.
+    healthy: bool,
+}
+
+impl SidecarProcess {
+    /// Launch `program args` with piped stdio and start its stderr drain.
+    fn spawn(
+        label: &'static str,
+        program: &Path,
+        args: &[std::ffi::OsString],
+    ) -> Result<Self, ClientError> {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // Belt-and-braces: if a `Client` is dropped without a polite
+            // shutdown (or a replaced process is dropped), kill the child
+            // rather than leak it.
+            .kill_on_drop(true);
+
+        let mut child = command.spawn().map_err(|source| ClientError::Spawn {
+            program: program.display().to_string(),
+            source,
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or(ClientError::MissingStdio { which: "stdin" })?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or(ClientError::MissingStdio { which: "stdout" })?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or(ClientError::MissingStdio { which: "stderr" })?;
+
+        let stderr_pump = tokio::spawn(drain_sidecar_stderr(stderr));
+        debug!(label, pid = ?child.id(), "slang sidecar spawned");
+        Ok(Self {
+            label,
+            conn: Connection::new(BufReader::new(stdout), stdin),
+            child,
+            stderr_pump,
+            healthy: true,
+        })
+    }
+
+    /// Inspect a request's outcome; on an error the process can't recover
+    /// from, mark it unhealthy and kill it now (a hung sidecar would
+    /// otherwise keep burning CPU on a request nobody is waiting for).
+    fn note_result<T>(&mut self, result: &Result<T, ConnectionError>) {
+        if let Err(e) = result {
+            if e.needs_restart() {
+                warn!(
+                    label = self.label,
+                    error = %e,
+                    "slang sidecar is gone or hung; it will be restarted before the next request",
+                );
+                self.healthy = false;
+                let _ = self.child.start_kill();
+            }
+        }
+    }
+}
+
+impl Drop for SidecarProcess {
+    fn drop(&mut self) {
+        self.stderr_pump.abort();
+    }
+}
 
 /// The expand sidecar's connection plus the input-hash of the file set it
 /// last loaded successfully. Kept in one mutex so the hash can never drift
 /// from what the connection actually sent (the negotiation in
 /// [`expand_with_cache`] reads and writes both under one guard hold).
 struct ExpandConnection {
-    conn: SidecarConnection,
+    process: SidecarProcess,
     /// `Some(hash)` after a successful full-payload expand; `None` until
     /// then and after any failed request (forces the next request to carry
     /// file payloads again).
     last_hash: Option<String>,
 }
 
-/// Hash the preprocessor-relevant fields of `params` — everything except
-/// `target_path` / `position` (always sent) and `input_hash` itself. Any
-/// edit to any file, or any config change, produces a different hash.
+/// The `input_hash` string sent with an `expandMacro` request: the shared
+/// [`crate::input_hash::expand_inputs_hash`], hex-encoded for the wire.
 fn expand_input_hash(params: &ExpandMacroParams) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for f in &params.files {
-        f.path.hash(&mut h);
-        f.text.hash(&mut h);
-        f.is_compilation_unit.hash(&mut h);
-    }
-    params.include_dirs.hash(&mut h);
-    for d in &params.defines {
-        d.name.hash(&mut h);
-        d.value.hash(&mut h);
-    }
-    params.extra_args.hash(&mut h);
-    params.single_unit.hash(&mut h);
-    params.timescale.hash(&mut h);
-    format!("{:016x}", h.finish())
+    format!("{:016x}", crate::input_hash::expand_inputs_hash(params))
 }
 
 /// Run one `expandMacro` round-trip with input-hash cache negotiation.
@@ -598,40 +671,30 @@ where
 /// the preprocessor (never builds the elaborated design), so its steady-state
 /// memory stays small.
 ///
+/// Self-healing: a sidecar that crashes or hits its request deadline is
+/// killed and transparently respawned before the next request on its
+/// connection, so one slang crash (or hang) costs one failed request rather
+/// than every slang feature for the rest of the session.
+///
 /// Drop semantics: dropping the `Client` drops both [`Child`]ren, which sends
 /// SIGKILL on Unix. For a graceful shutdown call [`Client::shutdown`] first,
 /// which sends the protocol-level `shutdown` request to each and waits on both.
 pub struct Client {
-    /// Connection for `compile`/elaborate. Wrapped in a `Mutex` because
-    /// [`Connection::request`] needs `&mut` access.
-    connection: Mutex<SidecarConnection>,
-    /// Dedicated connection (and process) for `expandMacro`, so an interactive
+    /// The sidecar binary, kept so a dead process can be respawned.
+    program: std::path::PathBuf,
+    /// Its command-line arguments (identical for both processes).
+    args: Vec<std::ffi::OsString>,
+    /// Process + connection for `compile`/elaborate. Wrapped in a `Mutex`
+    /// because [`Connection::request`] needs `&mut` access.
+    compile: Mutex<SidecarProcess>,
+    /// Dedicated process + connection for `expandMacro`, so an interactive
     /// expansion never queues behind — or stalls on — a long/stuck elaborate
-    /// holding `connection`. Bundled with the input-hash of the file set
-    /// last sent, so repeat expansions can skip the file payloads entirely
-    /// (see [`expand_with_cache`]).
+    /// holding `compile`. Bundled with the input-hash of the file set last
+    /// sent, so repeat expansions can skip the file payloads entirely (see
+    /// [`expand_with_cache`]).
     expand_connection: Mutex<ExpandConnection>,
-    /// The compile sidecar process. Held under a `Mutex` so `shutdown` can
-    /// `wait` without competing with anyone else; `drop` doesn't need the lock.
-    child: Mutex<Child>,
-    /// The expand sidecar process.
-    expand_child: Mutex<Child>,
-    /// Background tasks draining each sidecar's stderr line-by-line and
-    /// re-emitting it through `tracing`. Held to keep the tasks alive for the
-    /// lifetime of the client; aborted on drop.
-    stderr_pump: Option<JoinHandle<()>>,
-    expand_stderr_pump: Option<JoinHandle<()>>,
-}
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        if let Some(h) = self.stderr_pump.take() {
-            h.abort();
-        }
-        if let Some(h) = self.expand_stderr_pump.take() {
-            h.abort();
-        }
-    }
+    /// How many times a dead sidecar has been replaced (both processes).
+    restarts: std::sync::atomic::AtomicU64,
 }
 
 impl Client {
@@ -652,65 +715,51 @@ impl Client {
         A: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
-        let program_ref = program.as_ref();
-        // Materialise the args so both sidecars launch with identical command
-        // lines (an `IntoIterator` can only be consumed once).
+        let program = program.as_ref().to_path_buf();
+        // Materialise the args so both sidecars (and any respawn) launch
+        // with identical command lines.
         let args: Vec<std::ffi::OsString> =
             args.into_iter().map(|s| s.as_ref().to_os_string()).collect();
 
-        let (connection, child, stderr_pump) = Self::spawn_one(program_ref, &args)?;
-        let (expand_connection, expand_child, expand_stderr_pump) =
-            Self::spawn_one(program_ref, &args)?;
+        let compile = SidecarProcess::spawn("compile", &program, &args)?;
+        let expand = SidecarProcess::spawn("expand", &program, &args)?;
         debug!("slang sidecars spawned (compile + expand)");
         Ok(Self {
-            connection: Mutex::new(connection),
+            program,
+            args,
+            compile: Mutex::new(compile),
             expand_connection: Mutex::new(ExpandConnection {
-                conn: expand_connection,
+                process: expand,
                 last_hash: None,
             }),
-            child: Mutex::new(child),
-            expand_child: Mutex::new(expand_child),
-            stderr_pump: Some(stderr_pump),
-            expand_stderr_pump: Some(expand_stderr_pump),
+            restarts: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
-    /// Spawn one sidecar process and wire its stdio into a [`Connection`] plus
-    /// a background stderr-draining task. Shared by the compile and expand
-    /// sidecars so they are launched identically.
-    fn spawn_one(program: &Path, args: &[std::ffi::OsString]) -> Result<SpawnedSidecar, ClientError> {
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // We don't want a stray SIGINT from the editor's terminal to
-            // tear down the sidecar before the server can shut down
-            // cleanly. `kill_on_drop` keeps the cleanup story simple.
-            .kill_on_drop(true);
+    /// Replace `process` with a fresh spawn if a previous request left it
+    /// dead or hung. Returns `true` when a respawn happened (the caller then
+    /// drops any per-process state, like the expand payload hash).
+    ///
+    /// Lazy by design: a deterministic crash (an input slang can't handle)
+    /// costs one spawn per request, not a respawn loop.
+    fn ensure_healthy(&self, process: &mut SidecarProcess) -> Result<bool, ClientError> {
+        if process.healthy {
+            return Ok(false);
+        }
+        let label = process.label;
+        // Dropping the old process kills it (kill_on_drop) and aborts its
+        // stderr pump.
+        *process = SidecarProcess::spawn(label, &self.program, &self.args)?;
+        let total = self.restarts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        warn!(label, restarts = total, "restarted the slang sidecar");
+        Ok(true)
+    }
 
-        let mut child = command.spawn().map_err(|source| ClientError::Spawn {
-            program: program.display().to_string(),
-            source,
-        })?;
-
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or(ClientError::MissingStdio { which: "stdin" })?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or(ClientError::MissingStdio { which: "stdout" })?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or(ClientError::MissingStdio { which: "stderr" })?;
-
-        let stderr_pump = tokio::spawn(drain_sidecar_stderr(stderr));
-        let connection = Connection::new(BufReader::new(stdout), stdin);
-        Ok((connection, child, stderr_pump))
+    /// How many times a crashed or hung sidecar has been replaced since this
+    /// client was spawned.
+    #[must_use]
+    pub fn restart_count(&self) -> u64 {
+        self.restarts.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Run a `compile` request against the sidecar.
@@ -720,20 +769,25 @@ impl Client {
     ///
     /// Bounded by `COMPILE_TIMEOUT` so a hung sidecar surfaces as
     /// [`ConnectionError::Timeout`] instead of blocking the elaborate task
-    /// forever.
+    /// forever. A crashed or timed-out sidecar is restarted before the next
+    /// request.
     pub async fn compile(
         &self,
         params: &ElaborateParams,
     ) -> Result<CompileResult, ClientError> {
         mimir_core::time_scope!("slang.compile.client_total");
-        let mut conn = {
+        let mut process = {
             mimir_core::time_scope!("slang.compile.client_lock_wait");
-            self.connection.lock().await
+            self.compile.lock().await
         };
+        self.ensure_healthy(&mut process)?;
         mimir_core::time_scope!("slang.compile.connection_total");
-        Ok(conn
+        let result = process
+            .conn
             .request_with_deadline(methods::COMPILE, params, COMPILE_TIMEOUT)
-            .await?)
+            .await;
+        process.note_result(&result);
+        Ok(result?)
     }
 
     /// Run an `expandMacro` request against the **dedicated expand sidecar**,
@@ -750,11 +804,11 @@ impl Client {
         params: &ExpandMacroParams,
     ) -> Result<ExpandMacroResult, ClientError> {
         mimir_core::time_scope!("slang.expand_macro.client_total");
-        let state = &mut *{
+        let mut guard = {
             mimir_core::time_scope!("slang.expand_macro.client_lock_wait");
             self.expand_connection.lock().await
         };
-        Ok(expand_with_cache(&mut state.conn, &mut state.last_hash, params).await?)
+        self.expand_on(&mut guard, params).await
     }
 
     /// Non-blocking variant of [`Client::expand_macro`].
@@ -772,12 +826,26 @@ impl Client {
         params: &ExpandMacroParams,
     ) -> Result<ExpandMacroResult, ClientError> {
         mimir_core::time_scope!("slang.expand_macro.client_total");
-        let mut guard = match self.expand_connection.try_lock() {
-            Ok(state) => state,
-            Err(_) => return Err(ClientError::Busy),
+        let Ok(mut guard) = self.expand_connection.try_lock() else {
+            return Err(ClientError::Busy);
         };
-        let state = &mut *guard;
-        Ok(expand_with_cache(&mut state.conn, &mut state.last_hash, params).await?)
+        self.expand_on(&mut guard, params).await
+    }
+
+    /// Shared body of the two expand entry points, run under the expand
+    /// connection's lock.
+    async fn expand_on(
+        &self,
+        state: &mut ExpandConnection,
+        params: &ExpandMacroParams,
+    ) -> Result<ExpandMacroResult, ClientError> {
+        if self.ensure_healthy(&mut state.process)? {
+            // A fresh process has none of the old one's cached buffers.
+            state.last_hash = None;
+        }
+        let result = expand_with_cache(&mut state.process.conn, &mut state.last_hash, params).await;
+        state.process.note_result(&result);
+        Ok(result?)
     }
 
     /// Send the `shutdown` request to **both** sidecars, then wait for each
@@ -792,25 +860,25 @@ impl Client {
     /// ignores the polite request is killed rather than allowed to hang the
     /// server's own shutdown.
     pub async fn shutdown(self) -> Result<(), ClientError> {
-        // We only care whether the request *got out*; each sidecar is allowed
-        // to drop its connection without responding to `shutdown`.
-        Self::send_shutdown(&mut *self.connection.lock().await).await;
-        Self::send_shutdown(&mut self.expand_connection.lock().await.conn).await;
+        let mut compile = self.compile.lock().await;
+        let mut expand = self.expand_connection.lock().await;
+        Self::send_shutdown(&mut compile.conn).await;
+        Self::send_shutdown(&mut expand.process.conn).await;
 
-        Self::wait_or_kill(&self.child, "compile").await?;
-        Self::wait_or_kill(&self.expand_child, "expand").await?;
+        Self::wait_or_kill(&mut compile.child, "compile").await?;
+        Self::wait_or_kill(&mut expand.process.child, "expand").await?;
         Ok(())
     }
 
-    /// Send a `shutdown` request over one connection, logging (but not
-    /// propagating) the expected "connection closed" outcome.
+    /// Best-effort `shutdown` request on one connection, bounded by
+    /// `SHUTDOWN_TIMEOUT`.
     async fn send_shutdown(conn: &mut SidecarConnection) {
         let res: Result<serde_json::Value, _> = conn
             .request_with_deadline(methods::SHUTDOWN, &serde_json::Value::Null, SHUTDOWN_TIMEOUT)
             .await;
         if let Err(e) = res {
-            // `Closed` is the expected outcome. Anything else is worth a warn
-            // so we notice misbehaving sidecars.
+            // Closed / Io after a shutdown request just means the sidecar
+            // exited before (or while) replying — the expected outcome.
             match e {
                 ConnectionError::Closed | ConnectionError::Io(_) => {
                     debug!(error = %e, "sidecar closed during shutdown (expected)");
@@ -820,19 +888,17 @@ impl Client {
         }
     }
 
-    /// Wait for one sidecar child to exit, killing it if it outlives
-    /// [`SHUTDOWN_TIMEOUT`]. The kill path returns `Ok` — a sidecar that had
-    /// to be killed is a logged anomaly, not a failure of *our* shutdown.
-    async fn wait_or_kill(child: &Mutex<Child>, label: &str) -> Result<(), ClientError> {
-        let mut guard = child.lock().await;
-        match tokio::time::timeout(SHUTDOWN_TIMEOUT, guard.wait()).await {
+    /// Wait for `child` to exit, killing it if it outlives
+    /// `SHUTDOWN_TIMEOUT`.
+    async fn wait_or_kill(child: &mut Child, label: &str) -> Result<(), ClientError> {
+        match tokio::time::timeout(SHUTDOWN_TIMEOUT, child.wait()).await {
             Ok(status) => {
                 debug!(status = ?status?, label, "sidecar exited");
             }
             Err(_elapsed) => {
                 warn!(label, "sidecar ignored shutdown request; killing it");
-                let _ = guard.start_kill();
-                let _ = guard.wait().await;
+                let _ = child.start_kill();
+                let _ = child.wait().await;
             }
         }
         Ok(())
@@ -845,6 +911,14 @@ impl ConnectionError {
     #[must_use]
     pub fn is_terminal(&self) -> bool {
         matches!(self, ConnectionError::Closed | ConnectionError::Io(_))
+    }
+
+    /// `true` when the process behind the connection must be replaced:
+    /// it is gone ([`Self::is_terminal`]) or it blew its deadline — a hung
+    /// sidecar would make every later request queue behind the stuck one.
+    #[must_use]
+    pub fn needs_restart(&self) -> bool {
+        self.is_terminal() || matches!(self, ConnectionError::Timeout { .. })
     }
 }
 
@@ -1555,4 +1629,64 @@ mod tests {
             Err(other) => panic!("expected Spawn error, got {other:?}"),
         }
     }
+
+    /// Regression: the sidecar processes were spawned once. After a crash
+    /// every later request failed immediately (and after a timeout queued
+    /// behind the hung one), so all slang features stayed dead until the
+    /// editor restarted the server. A dead sidecar must be replaced before
+    /// the next request.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn regression_crashed_sidecar_is_respawned() {
+        // A stand-in sidecar: the first process to receive a request exits
+        // without answering (a crash); every later one answers `compile`.
+        const SCRIPT: &str = r#"
+read -r line
+if [ ! -e "$1" ]; then : > "$1"; exit 1; fi
+while :; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  printf '{"id":%s,"result":{"ast":{"files":[]},"diagnostics":[]}}\n' "$id"
+  read -r line || exit 0
+done
+"#;
+        let dir = std::env::temp_dir().join(format!("mimir-respawn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let flag = dir.join("crashed-once");
+        let _ = std::fs::remove_file(&flag);
+        let client = Client::spawn(
+            "/bin/sh",
+            ["-c", SCRIPT, "fake-sidecar", flag.to_str().unwrap()],
+        )
+        .await
+        .expect("spawn");
+        let params = ElaborateParams {
+            files: vec![],
+            include_dirs: vec![],
+            defines: vec![],
+            top: None,
+            extra_args: vec![],
+            single_unit: false,
+            timescale: None,
+        };
+
+        let first = client.compile(&params).await;
+        assert!(
+            matches!(&first, Err(ClientError::Connection(e)) if e.is_terminal()),
+            "the crash surfaces as a terminal error, got {first:?}",
+        );
+        let second = client.compile(&params).await;
+        assert!(second.is_ok(), "the next request goes to a fresh sidecar, got {second:?}");
+        assert_eq!(client.restart_count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A timeout means a hung sidecar: it must be replaced too, or every
+    /// later request queues behind the stuck one.
+    #[test]
+    fn regression_timeout_requires_a_restart() {
+        assert!(ConnectionError::Timeout { secs: 1 }.needs_restart());
+        assert!(ConnectionError::Closed.needs_restart());
+        assert!(!ConnectionError::EmptyResponse { id: 1 }.needs_restart());
+    }
+
 }

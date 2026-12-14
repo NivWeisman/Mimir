@@ -83,7 +83,7 @@ impl SyntaxService {
             return Some(t);
         }
         let text = fallback_text?;
-        self.ts.parse(&text, &[], None).await.map(|r| r.tree)
+        self.ts.parse(text, &[], None).await.map(|r| r.tree)
     }
 
     /// Snapshot the cached tree *and* symbol index for `uri` together.
@@ -111,7 +111,7 @@ impl SyntaxService {
             Some(t) => t,
             None => {
                 let text = fallback_text?;
-                self.ts.parse(&text, &[], None).await?.tree
+                self.ts.parse(text, &[], None).await?.tree
             }
         };
         Some((tree, index))

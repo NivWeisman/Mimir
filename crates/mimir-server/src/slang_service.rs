@@ -16,7 +16,6 @@
 //! needs to call named methods rather than holding locks directly.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -281,16 +280,10 @@ impl SlangService {
             .map(|p| Duration::from_millis(p.debounce_ms))
     }
 
-    /// Drop the entire closed-file disk cache. Called on `did_open` and
-    /// `did_close` when a file transitions between the closed and open states.
-    pub(crate) async fn clear_closed_file_cache(&self) {
-        *self.closed_file_cache.write().await = None;
-    }
-
-    /// Evict a single path from the closed-file cache. Called on
-    /// `did_change_watched_files` CHANGED/CREATED events so the next request
-    /// re-reads the updated file from disk while keeping all other cached
-    /// entries.
+    /// Evict a single path from the closed-file cache, so the next request
+    /// re-reads it from disk while every other cached entry is kept. Called
+    /// on `did_change_watched_files` events and on `did_close` (the closed
+    /// file is disk-authoritative again).
     pub(crate) async fn evict_closed_file(&self, path: &Path) {
         let mut guard = self.closed_file_cache.write().await;
         if let Some(cache) = guard.as_mut() {
@@ -356,27 +349,12 @@ impl SlangService {
     /// Hash the inputs of an [`ElaborateParams`] for cache-keying.
     ///
     /// Deterministic within one process (sufficient for an in-memory equality
-    /// check). Any change to a file's text, the filelist, include paths, or
-    /// defines produces a different hash.
+    /// check). Any change to anything slang would see — file texts, the
+    /// filelist, include paths, defines, `top`, extra args, `single_unit`,
+    /// `timescale` — produces a different hash. Shares its implementation
+    /// with the client's `expandMacro` cache ([`mimir_slang::input_hash`]).
     pub(crate) fn hash_inputs(params: &ElaborateParams) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        for f in &params.files {
-            f.path.hash(&mut h);
-            f.text.hash(&mut h);
-            f.is_compilation_unit.hash(&mut h);
-        }
-        for d in &params.include_dirs {
-            d.hash(&mut h);
-        }
-        for d in &params.defines {
-            d.name.hash(&mut h);
-            d.value.hash(&mut h);
-        }
-        params.top.hash(&mut h);
-        for arg in &params.extra_args {
-            arg.hash(&mut h);
-        }
-        h.finish()
+        mimir_slang::compilation_inputs_hash(params)
     }
 
     /// Forward a compile request to the sidecar.
@@ -455,6 +433,27 @@ impl SlangService {
         slang.try_expand_macro(params).await
     }
 
+}
+
+#[cfg(test)]
+impl SlangService {
+    /// Test hook: put `text` in the closed-file cache for `path`, as if an
+    /// elaborate had read it from disk.
+    pub(crate) async fn seed_closed_file_for_test(&self, path: &Path, text: &str) {
+        let mut guard = self.closed_file_cache.write().await;
+        let cache = guard.get_or_insert_with(ClosedFileDiskCache::default);
+        cache.texts.insert(path.to_path_buf(), Arc::from(text));
+    }
+
+    /// Test hook: the paths currently held by the closed-file cache.
+    pub(crate) async fn cached_closed_paths_for_test(&self) -> HashSet<PathBuf> {
+        self.closed_file_cache
+            .read()
+            .await
+            .as_ref()
+            .map(|c| c.texts.keys().cloned().collect())
+            .unwrap_or_default()
+    }
 }
 
 // --------------------------------------------------------------------------

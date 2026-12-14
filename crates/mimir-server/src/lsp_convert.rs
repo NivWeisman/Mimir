@@ -373,37 +373,47 @@ pub(crate) fn symbol_to_lsp_document_symbol(
 /// descendants, so we can nest in a single linear pass: each symbol's
 /// children are the contiguous run of subsequent symbols whose
 /// `full_range` is contained in this symbol's `full_range`.
+///
+/// Iterative (an explicit stack of open ancestors), per the "no recursive
+/// walkers" rule: nesting depth follows the source, and a recursion per
+/// level is a stack overflow waiting for a generated file.
 pub(crate) fn nest_symbols(symbols: &[Symbol]) -> Vec<DocumentSymbol> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < symbols.len() {
-        let (node, consumed) = nest_symbol_subtree(&symbols[i..]);
-        out.push(node);
-        i += consumed;
+    /// Close the innermost open symbol and attach it to its parent (or the
+    /// roots when it has none).
+    fn close_top(
+        stack: &mut Vec<(&Symbol, Vec<DocumentSymbol>)>,
+        roots: &mut Vec<DocumentSymbol>,
+    ) {
+        let Some((sym, children)) = stack.pop() else {
+            return;
+        };
+        let node = symbol_to_lsp_document_symbol(
+            sym,
+            if children.is_empty() { None } else { Some(children) },
+        );
+        match stack.last_mut() {
+            Some((_, siblings)) => siblings.push(node),
+            None => roots.push(node),
+        }
     }
-    out
-}
 
-/// Build one subtree starting at `symbols[0]`; returns the node plus
-/// the number of slice entries it (and its descendants) consumed.
-pub(crate) fn nest_symbol_subtree(symbols: &[Symbol]) -> (DocumentSymbol, usize) {
-    let head = &symbols[0];
-    let mut children: Vec<DocumentSymbol> = Vec::new();
-    let mut i = 1;
-    while i < symbols.len() && head.full_range.contains_range(symbols[i].full_range) {
-        let (child, consumed) = nest_symbol_subtree(&symbols[i..]);
-        children.push(child);
-        i += consumed;
+    let mut roots: Vec<DocumentSymbol> = Vec::new();
+    // Open ancestors of the next symbol, outermost first, each with the
+    // children collected for it so far.
+    let mut stack: Vec<(&Symbol, Vec<DocumentSymbol>)> = Vec::new();
+    for sym in symbols {
+        while stack
+            .last()
+            .is_some_and(|(open, _)| !open.full_range.contains_range(sym.full_range))
+        {
+            close_top(&mut stack, &mut roots);
+        }
+        stack.push((sym, Vec::new()));
     }
-    let node = symbol_to_lsp_document_symbol(
-        head,
-        if children.is_empty() {
-            None
-        } else {
-            Some(children)
-        },
-    );
-    (node, i)
+    while !stack.is_empty() {
+        close_top(&mut stack, &mut roots);
+    }
+    roots
 }
 
 /// Convert one parameter-name [`mimir_syntax::inlay::InlayLabel`] into the
@@ -1095,4 +1105,44 @@ mod tests {
         assert_eq!(legend.token_types.len(), TokenType::legend().len());
         assert_eq!(legend.token_modifiers.len(), TokenModifier::legend_names().len());
     }
+
+    /// Regression: nesting recursed once per level. A deeply nested symbol
+    /// chain must nest without growing the call stack.
+    #[test]
+    fn regression_nest_symbols_deep_chain_is_iterative() {
+        const DEPTH: u32 = 50_000;
+        let chain: Vec<Symbol> = (0..DEPTH)
+            .map(|i| Symbol {
+                name: format!("s{i}"),
+                kind: MSymbolKind::Module,
+                name_range: MRange::new(MPosition::new(i, 0), MPosition::new(i, 1)),
+                full_range: MRange::new(MPosition::new(i, 0), MPosition::new(2 * DEPTH - i, 0)),
+                params: None,
+                parent_class_name: None,
+                return_type: None,
+                decl_type: None,
+            })
+            .collect();
+        // A small stack: the old recursion overflowed here.
+        let out = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let nested = nest_symbols(&chain);
+                let mut depth = 0;
+                let mut node = nested.first();
+                while let Some(n) = node {
+                    depth += 1;
+                    node = n.children.as_ref().and_then(|c| c.first());
+                }
+                // Dropping the deep tree is recursive in `Drop`; leak it so
+                // the test measures nesting, not deallocation.
+                std::mem::forget(nested);
+                depth
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(out, DEPTH);
+    }
+
 }

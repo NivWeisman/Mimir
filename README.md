@@ -518,6 +518,7 @@ Within `mimir-server`, heavy logic is split into focused service modules:
 | `elaborate_service`  | Debounce, input-hash dedup, diagnostic publish lifecycle                     |
 | `ast_features`       | LSP feature lookups (definition, hover, completion, …) operating on `MimirAst` |
 | `hierarchy_features` | `callHierarchy/*` and `typeHierarchy/*` helpers (sync, lock-free)            |
+| `inlay_features`     | Parameter-name inlay hints: call site → callee resolution (sync, lock-free)   |
 | `diagnostics`        | Backend-agnostic `MimirDiag` → LSP `Diagnostic` conversion                  |
 | `workspace_index`    | Workspace-wide tree-sitter symbol index, identifier presence index           |
 | `filelist`           | `.f` tokenization, path resolution, `${VAR}` expansion                       |
@@ -557,7 +558,7 @@ For hacking on Mimir itself (not just installing it):
 
 ```bash
 cargo build  --workspace                    # debug build of all crates
-cargo test   --workspace                    # run all unit tests (676 today)
+cargo test   --workspace                    # run all unit tests (693 today)
 cargo clippy --workspace --all-targets -- -D warnings   # lint (incl. tests) with warnings as errors
 cargo fmt    --all                          # format
 make integration                            # python LSP integration tests (builds release binary first)
@@ -646,8 +647,14 @@ it is easy to grep:
 |-----------|-----------|-----|
 | Sidecar binary not found / cannot spawn | `WARN` | `[SlangError]` |
 | Compile RPC fails (crash, I/O, timeout) | `ERROR` | `[SlangError]` |
+| Sidecar crashed or hung and was replaced | `WARN` | `restarted the slang sidecar` |
 | Slang reports an error-severity diagnostic | `ERROR` | `[SlangError] compile diagnostic` |
 | Slang reports a warning-severity diagnostic | `WARN` | `[SlangError] compile warning` |
+
+A sidecar that crashes or blows its request deadline is killed and
+respawned before the next request on its connection (compile and expand are
+handled independently), so one slang crash costs one failed compile instead
+of every slang feature for the rest of the session.
 
 Each diagnostic entry carries structured fields: `file`, `line`, `code`, and
 `message`.  Filter them directly:
@@ -829,7 +836,7 @@ Legend: ✅ implemented · 🚧 in progress · ⬜ not yet · ❌ won't do
 
 ### Refactoring
 
-- ✅ `textDocument/rename` + `textDocument/prepareRename` — workspace-wide rename using the same reference engine as `textDocument/references` (scope-aware within a file, workspace-wide across open buffers and filelist-hydrated files). A name bound inside a function, task, `begin…end` block, loop, or procedure — a local, a formal argument, a loop variable — is renamed **only in its own file**: nothing outside can refer to it, so same-named symbols elsewhere are left alone. `prepareRename` validates the cursor is on an identifier and returns its span so the editor can pre-fill the input box. One `TextEdit` per occurrence per file, returned as a `WorkspaceEdit`. v1 limitations: tree-sitter only — no slang-backed scope/type-aware resolution (`pkg_a::foo` and `pkg_b::foo` are conflated by name); no hierarchical-name support; capped at 1 000 occurrences matching the `references` limit.
+- ✅ `textDocument/rename` + `textDocument/prepareRename` — workspace-wide rename using the same reference engine as `textDocument/references` (scope-aware within a file, workspace-wide across open buffers and filelist-hydrated files). A name bound inside a function, task, `begin…end` block, loop, or procedure — a local, a formal argument, a loop variable — is renamed **only in its own file**: nothing outside can refer to it, so same-named symbols elsewhere are left alone. `prepareRename` validates the cursor is on an identifier (system tasks/functions like `$display` are refused) and returns its span so the editor can pre-fill the input box; `rename` rejects a new name that isn't a valid SystemVerilog identifier (empty, illegal characters, a reserved keyword) with `InvalidParams` instead of breaking the code. One `TextEdit` per occurrence per file, returned as a `WorkspaceEdit`. v1 limitations: tree-sitter only — no slang-backed scope/type-aware resolution (`pkg_a::foo` and `pkg_b::foo` are conflated by name); no hierarchical-name support; capped at 1 000 occurrences matching the `references` limit.
 - ⬜ `textDocument/codeAction` (quick-fixes)
 - ✅ `textDocument/formatting` — whole-file via `verible-verilog-format` (see [docs/formatter.md](docs/formatter.md))
 - ✅ `textDocument/rangeFormatting` — selection snapped to whole lines, same backend
