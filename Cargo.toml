@@ -25,7 +25,7 @@ members = [
 ]
 
 [workspace.package]
-version      = "0.7.51"
+version      = "0.7.52"
 edition      = "2021"
 rust-version = "1.75"
 license      = "MIT OR Apache-2.0"
@@ -37,7 +37,7 @@ authors      = ["Mimir contributors"]
 # `tower-lsp` is the de-facto async LSP server crate in Rust. It builds on
 # `tower` + `tokio` and gives us a `LanguageServer` trait we just implement.
 tower-lsp = "0.20"
-tokio     = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "sync", "time"] }
+tokio     = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "sync", "time"] }
 
 # --- Text storage ----------------------------------------------------------
 # `ropey` is a UTF-8 rope. Critical for incremental edits: applying an LSP

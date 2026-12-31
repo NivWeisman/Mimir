@@ -30,6 +30,11 @@ receive a ``compile`` while that file is absent creates it and exits without
 answering — a slang crash. Every later process (the server's respawn)
 behaves normally.
 
+Process ids
+-----------
+When ``FAKE_SIDECAR_PID_FILE`` names a file, every sidecar process appends
+its pid to it on startup, so tests can check that none outlives the server.
+
 Request log
 -----------
 When ``FAKE_SIDECAR_LOG`` names a file, every request is appended to it as
@@ -98,6 +103,10 @@ def _compile(params: dict) -> dict:
 
 
 def main() -> int:
+    pid_file = os.environ.get("FAKE_SIDECAR_PID_FILE")
+    if pid_file:
+        with open(pid_file, "a", encoding="utf-8") as fh:
+            fh.write(f"{os.getpid()}\n")
     for raw in sys.stdin:
         raw = raw.strip()
         if not raw:

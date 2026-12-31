@@ -558,7 +558,7 @@ For hacking on Mimir itself (not just installing it):
 
 ```bash
 cargo build  --workspace                    # debug build of all crates
-cargo test   --workspace                    # run all unit tests (693 today)
+cargo test   --workspace                    # run all unit tests (699 today)
 cargo clippy --workspace --all-targets -- -D warnings   # lint (incl. tests) with warnings as errors
 cargo fmt    --all                          # format
 make integration                            # python LSP integration tests (builds release binary first)
@@ -688,7 +688,12 @@ panic can neither answer requests nor exit on its own, and the editor only
 restarts a language server it sees die. Panics in background tasks
 (indexing, elaboration) are logged and contained to that task.
 
-For testing that behaviour there is a fault-injection request,
+The server also exits when its **input closes**, whether or not the editor
+sent `shutdown` / `exit` first, so a crashed editor or a dropped SSH link
+does not leave copies running. Requests still in flight get 2 seconds to
+finish; whatever remains, including the slang sidecar, is then stopped.
+
+For testing the panic behaviour there is a fault-injection request,
 `mimir/debug/panic`. It is inert unless the server was started with
 `MIMIR_DEBUG_HOOKS` set — never set that in an editor configuration.
 
