@@ -15,6 +15,7 @@
 //! stdin/stdout. See `editors/` for examples.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tower_lsp::{LspService, Server};
 
@@ -38,6 +39,7 @@ mod parse_provider;
 mod paths;
 mod project;
 mod references_features;
+mod session;
 mod slang_adapter;
 mod slang_service;
 mod source_io;
@@ -58,8 +60,27 @@ pub const SLANG_PATH_ENV: &str = "MIMIR_SLANG_PATH";
 /// an editor configuration.
 pub const DEBUG_HOOKS_ENV: &str = "MIMIR_DEBUG_HOOKS";
 
-#[tokio::main]
-async fn main() {
+/// How long process exit waits for background tasks (indexing, elaboration)
+/// to reach a point where they can be cancelled.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn main() -> std::io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    // `block_on` keeps the request loop on the main thread, which the panic
+    // hook in `run` relies on.
+    runtime.block_on(run());
+    // `#[tokio::main]` would wait here without limit for tasks that are busy
+    // on a worker thread. Shutting down explicitly cancels every task —
+    // which drops, and so kills, the sidecar children — in bounded time.
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    Ok(())
+}
+
+/// Set up logging, the panic hook and the LSP service, then serve on stdio
+/// until the session ends.
+async fn run() {
     // Logging goes to stderr — see `mimir_core::logging` for the rationale.
     // We swallow the error if a subscriber is already installed (e.g. if a
     // test harness wired one up), because there's nothing actionable to do.
@@ -112,8 +133,9 @@ async fn main() {
 
     // tower-lsp's `Server::new(stdin, stdout, socket)` expects an async
     // reader and writer. `tokio::io::stdin/stdout` are line-buffered async
-    // wrappers around the OS streams.
-    let stdin = tokio::io::stdin();
+    // wrappers around the OS streams. stdin goes through a relay so that we
+    // learn about a dropped connection independently of the server.
+    let (stdin, input_closed) = session::relay_input(tokio::io::stdin());
     let stdout = tokio::io::stdout();
 
     // `LspService::new` takes a closure that gets the `Client` handle and
@@ -131,13 +153,18 @@ async fn main() {
         .custom_method("mimir/uvmDb", backend::Backend::uvm_db)
         .custom_method("mimir/debug/panic", backend::Backend::debug_panic)
         .finish();
-    Server::new(stdin, stdout, socket).serve(service).await;
+    let end = session::serve_until_input_closes(
+        Server::new(stdin, stdout, socket).serve(service),
+        input_closed,
+        session::INPUT_CLOSED_GRACE,
+    )
+    .await;
 
-    tracing::info!("mimir-server shutting down");
+    tracing::info!(?end, "mimir-server shutting down");
 }
 
 /// Whether a panic on the thread named `thread_name` takes the LSP request
-/// loop down with it (see the panic hook in [`main`]): true for the main
+/// loop down with it (see the panic hook in [`run`]): true for the main
 /// thread, false for runtime worker / blocking-pool threads.
 fn panic_is_fatal(thread_name: Option<&str>) -> bool {
     thread_name == Some("main")

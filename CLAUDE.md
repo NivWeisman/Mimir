@@ -50,7 +50,7 @@ Don't introduce cycles; don't pull `tower-lsp` or `tokio` into the lower crates.
 
 ```bash
 cargo check  --workspace
-cargo test   --workspace                   # 693 unit tests today
+cargo test   --workspace                   # 699 unit tests today
 cargo clippy --workspace --all-targets -- -D warnings   # lints test code too
 cargo build  --release                     # produces target/release/mimir-server
 ```
@@ -193,6 +193,7 @@ one.
   | `completion_score` | Fuzzy subsequence scorer (used by completion + workspace symbols) |
   | `mimir-slang` crate | Sidecar process lifecycle (incl. respawn after crash/hang) + NDJSON framing + protocol types |
   | `mimir-ast` crate | Backend-agnostic AST data types — no I/O, no parser, no LSP deps |
+  | `session` | Bounding the LSP session's lifetime by its input stream |
   | `backend` | LSP wire glue — thin coordinator only |
 
 ## When making changes

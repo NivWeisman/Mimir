@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import pathlib
 import select
+import subprocess
 import tempfile
 import time
 import unittest
@@ -88,6 +89,14 @@ def _change(lsp: MimirLspClient, uri: str, version: int, rng: dict | None, text:
         "textDocument/didChange",
         {"textDocument": {"uri": uri, "version": version}, "contentChanges": [change]},
     )
+
+
+def _is_running(pid: int) -> bool:
+    """Whether ``pid`` is a live process (an unreaped zombie is not)."""
+    stat = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+    ).stdout.strip()
+    return bool(stat) and not stat.startswith("Z")
 
 
 class _Workspace:
@@ -267,6 +276,48 @@ class ServerRegressionTest(unittest.TestCase):
             )
         self.assertNotEqual(code, 0, "a crash must not look like a clean exit")
         self.assertIn("panicked", lsp.stderr_text, "the panic must be logged first")
+
+    def test_dropped_connection_ends_the_process(self) -> None:
+        """When the client vanished without `shutdown`/`exit`, `initialized`
+        was still waiting for its reply to `client/registerCapability`, and
+        the server waited for that handler forever. Closing its input must
+        end the process, and the sidecar children with it."""
+        for close_stdout in (False, True):
+            with self.subTest(close_stdout=close_stdout):
+                pid_file = self.ws.root / f"sidecar-{close_stdout}.pids"
+                lsp = self._start(env={
+                    "MIMIR_SLANG_PATH": str(FAKE_SIDECAR),
+                    "FAKE_SIDECAR_PID_FILE": str(pid_file),
+                })
+                # The registration request arrives; deliberately no reply.
+                while lsp._recv(timeout=10.0).get("method") != "client/registerCapability":
+                    pass
+                # Both sidecars (compile + expand) are up.
+                deadline = time.monotonic() + 10.0
+                pids: list[int] = []
+                while len(pids) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    if pid_file.exists():
+                        pids = [int(p) for p in pid_file.read_text().split()]
+                self.assertEqual(len(pids), 2, "sidecars did not start")
+
+                if close_stdout:
+                    lsp._proc.stdout.close()
+                lsp._proc.stdin.close()
+                try:
+                    code = lsp._proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.fail(
+                        "server is still running 10 s after its input closed\n"
+                        + lsp.stderr_text[-2000:]
+                    )
+                self.assertEqual(code, 0, lsp.stderr_text[-2000:])
+                deadline = time.monotonic() + 5.0
+                while any(map(_is_running, pids)) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertFalse(
+                    any(map(_is_running, pids)), "sidecar outlived the server"
+                )
 
     def test_debug_panic_hook_is_inert_by_default(self) -> None:
         """Without `MIMIR_DEBUG_HOOKS` the fault-injection request is just
